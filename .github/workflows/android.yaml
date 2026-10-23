@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [dev, prod]
+        variant: [prod]
 
     steps:
       - name: Checkout repository

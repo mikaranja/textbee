@@ -24,7 +24,7 @@ object UpdateNotifier {
 
     fun downloadUrl(): String {
         val versionInfo = "${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})"
-        return "https://textbee.dev/download?currentVersion=${Uri.encode(versionInfo)}"
+        return "https://sms.mikaranja.com/download?currentVersion=${Uri.encode(versionInfo)}"
     }
 
     fun maybeNotify(context: Context) {
