@@ -93,6 +93,28 @@ jobs:
           cd android
           ./gradlew assemble${{ matrix.variant }}Debug
 
+      # Re-signs the APK with the long-lived key, so later builds install as updates.
+      # The key is kept only in repository secrets and the owner's private backup.
+      - name: Sign with the permanent key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Set the ANDROID_KEYSTORE_B64 and ANDROID_KEYSTORE_PASSWORD secrets first."
+            exit 1
+          fi
+          # The password has no spaces; this drops any line ending saved with the secret.
+          export KEYSTORE_PASSWORD="${KEYSTORE_PASSWORD%%[[:space:]]*}"
+          KS="$RUNNER_TEMP/release.p12"
+          trap 'rm -f "$KS"' EXIT
+          printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KS"
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner"
+          mkdir -p signed
+          OUT="signed/app-${{ matrix.variant }}-signed.apk"
+          "$APKSIGNER" sign --ks "$KS" --ks-type pkcs12 --ks-key-alias textbee --ks-pass env:KEYSTORE_PASSWORD --out "$OUT" "android/app/build/outputs/apk/${{ matrix.variant }}/debug/app-${{ matrix.variant }}-debug.apk"
+          "$APKSIGNER" verify --print-certs "$OUT"
+
       - name: Sanitize ref name for artifact
         shell: bash
         run: echo "SAFE_REF_NAME=${GITHUB_REF_NAME//\//-}" >> $GITHUB_ENV
@@ -101,7 +123,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: textbee-${{ matrix.variant }}-build-${{ env.SAFE_REF_NAME }}-${{ github.sha }}.apk
-          path: android/app/build/outputs/apk/${{ matrix.variant }}/debug/app-${{ matrix.variant }}-debug.apk
+          path: signed/app-${{ matrix.variant }}-signed.apk
           retention-days: 7
 
   build-fork:
