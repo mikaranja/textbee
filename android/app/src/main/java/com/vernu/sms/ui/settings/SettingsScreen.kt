@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -25,6 +26,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vernu.sms.BuildConfig
+import com.vernu.sms.helpers.ApiKeyMask
+import com.vernu.sms.helpers.Links
+import com.vernu.sms.helpers.PreferredSim
+import com.vernu.sms.helpers.SmsPermissionHelp
+import com.vernu.sms.ui.components.rememberReceiveSmsPermission
+import com.vernu.sms.ui.onboarding.OnboardingActivity
+import com.vernu.sms.ui.components.AppOutlinedButton
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -40,6 +48,7 @@ fun SettingsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showDisconnectDialog by remember { mutableStateOf(false) }
+    var disconnecting by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showDeviceNameDialog by remember { mutableStateOf(false) }
     var editedDeviceName by remember(state.deviceName) { mutableStateOf(state.deviceName) }
@@ -62,7 +71,12 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val receivePermission = rememberReceiveSmsPermission()
+    val receivePermissionMissing = state.isReceiveSmsEnabled && !receivePermission.granted
+
+    // The main frame already applies the navigation bar
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
                 title = {
@@ -87,10 +101,18 @@ fun SettingsScreen(
         ) {
             SettingsSectionHeader("Account")
 
+            if (state.accountLabel.isNotEmpty()) {
+                SettingsRow(
+                    icon = Icons.Default.AccountCircle,
+                    title = "Account",
+                    subtitle = state.accountLabel
+                )
+            }
+
             SettingsRow(
                 icon = Icons.Default.Fingerprint,
                 title = "Device ID",
-                subtitle = state.deviceId.ifEmpty { "—" },
+                subtitle = state.deviceId.ifEmpty { "Not set" },
                 subtitleFont = FontFamily.Monospace,
                 trailing = {
                     IconButton(onClick = { clipboard.setText(AnnotatedString(state.deviceId)) }) {
@@ -102,11 +124,19 @@ fun SettingsScreen(
             SettingsRow(
                 icon = Icons.Default.Key,
                 title = "API Key",
-                subtitle = if (state.apiKey.isEmpty()) "—" else "••••••••" + state.apiKey.takeLast(4),
+                subtitle = if (state.apiKey.isEmpty()) "Not set" else ApiKeyMask.format(state.apiKey)
+            )
+
+            SettingsRow(
+                icon = Icons.Default.Key,
+                title = "Reconnect this device",
+                subtitle = if (state.isApiKeyRejected) "Disconnected. Tap to reconnect." else null,
+                subtitleColor = if (state.isApiKeyRejected) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                onClick = { context.startActivity(OnboardingActivity.addApiKeyIntent(context)) },
                 trailing = {
-                    IconButton(onClick = { clipboard.setText(AnnotatedString(state.apiKey)) }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(18.dp))
-                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             )
 
@@ -147,14 +177,15 @@ fun SettingsScreen(
                 onCheckedChange = { viewModel.setGatewayEnabled(it) }
             )
 
-            if (state.availableSims.size > 1) {
+            // Also shown for a stored choice on a one-SIM phone, so it can be set back to the default
+            if (state.availableSims.size > 1 || state.preferredSimSlot != PreferredSim.NONE) {
                 SimSelectionRow(
                     sims = state.availableSims,
-                    selectedId = state.preferredSimSubscriptionId,
+                    selectedSlot = state.preferredSimSlot,
                     onSelect = { viewModel.setPreferredSim(it) }
                 )
                 Text(
-                    text = "Use the simSubscriptionId field in your API requests to override this setting",
+                    text = "Used when a request names no SIM. simSlotIndex in a request overrides it.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 56.dp, end = 16.dp, bottom = 8.dp)
@@ -166,9 +197,24 @@ fun SettingsScreen(
             SettingsSwitchRow(
                 icon = Icons.Default.MoveToInbox,
                 title = "Receive SMS",
-                subtitle = "Forward incoming SMS to backend",
+                subtitle = if (receivePermissionMissing)
+                    "Android has not allowed the SMS permission yet. Tap to fix."
+                else
+                    "Forward incoming SMS to backend",
+                subtitleColor = if (receivePermissionMissing) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
                 checked = state.isReceiveSmsEnabled,
-                onCheckedChange = { viewModel.setReceiveSms(it) }
+                // The switch always saves. A missing permission only shows a warning.
+                onCheckedChange = {
+                    viewModel.setReceiveSms(it)
+                    if (it) receivePermission.requestIfAskable()
+                },
+                onClick = if (receivePermissionMissing) {
+                    {
+                        if (receivePermission.blocked) SmsPermissionHelp.openAppSettings(context)
+                        else receivePermission.request()
+                    }
+                } else null
             )
 
             SettingsRow(
@@ -244,7 +290,7 @@ fun SettingsScreen(
                 onClick = {
                     val versionInfo = "${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})"
                     val url = "https://sms.mikaranja.com/download?currentVersion=${Uri.encode(versionInfo)}"
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    Links.open(context, url)
                 },
                 trailing = {
                     Icon(Icons.Default.OpenInBrowser, contentDescription = null,
@@ -258,7 +304,7 @@ fun SettingsScreen(
                 icon = Icons.Default.SupportAgent,
                 title = "Get Support",
                 onClick = {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://sms.mikaranja.com/dashboard/account/get-support")))
+                    Links.open(context, "https://sms.mikaranja.com/dashboard/account/get-support")
                 },
                 trailing = {
                     Icon(Icons.Default.OpenInBrowser, contentDescription = null,
@@ -271,7 +317,7 @@ fun SettingsScreen(
                 title = "Join our Discord",
                 subtitle = "Get help from the community",
                 onClick = {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://sms.mikaranja.com/discord")))
+                    Links.open(context, "https://sms.mikaranja.com/discord")
                 },
                 trailing = {
                     Icon(Icons.Default.OpenInBrowser, contentDescription = null,
@@ -306,7 +352,7 @@ fun SettingsScreen(
                 icon = Icons.Default.Gavel,
                 title = "Terms of Service",
                 onClick = {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://sms.mikaranja.com/terms-of-service")))
+                    Links.open(context, "https://sms.mikaranja.com/terms-of-service")
                 },
                 trailing = {
                     Icon(Icons.Default.OpenInBrowser, contentDescription = null,
@@ -318,7 +364,7 @@ fun SettingsScreen(
                 icon = Icons.Default.Policy,
                 title = "Privacy Policy",
                 onClick = {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://sms.mikaranja.com/privacy-policy")))
+                    Links.open(context, "https://sms.mikaranja.com/privacy-policy")
                 },
                 trailing = {
                     Icon(Icons.Default.OpenInBrowser, contentDescription = null,
@@ -402,16 +448,16 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
+                        AppOutlinedButton(
                             onClick = {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://sms.mikaranja.com")))
+                                Links.open(context, "https://sms.mikaranja.com")
                             }
                         ) {
                             Text("sms.mikaranja.com")
                         }
-                        OutlinedButton(
+                        AppOutlinedButton(
                             onClick = {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/textbee/textbee")))
+                                Links.open(context, "https://github.com/textbee/textbee")
                             }
                         ) {
                             Text("GitHub")
@@ -428,12 +474,18 @@ fun SettingsScreen(
     if (showDisconnectDialog) {
         AlertDialog(
             onDismissRequest = { showDisconnectDialog = false },
-            title = { Text("Disconnect Device?") },
-            text = { Text("This will remove all credentials from this device. You'll need to reconnect to use the gateway.") },
+            title = { Text("Disconnect this phone?") },
+            text = {
+                Text(
+                    "It stops sending and receiving SMS. The device stays in your dashboard, turned off, " +
+                        "with its history. To use this phone with another account, disconnect first."
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showDisconnectDialog = false
+                        disconnecting = true
                         onDisconnect()
                     },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
@@ -442,6 +494,19 @@ fun SettingsScreen(
             dismissButton = {
                 TextButton(onClick = { showDisconnectDialog = false }) { Text("Cancel") }
             }
+        )
+    }
+
+    if (disconnecting) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Disconnecting") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                }
+            },
+            confirmButton = {}
         )
     }
 }
@@ -462,6 +527,7 @@ private fun SettingsRow(
     title: String,
     subtitle: String? = null,
     subtitleFont: FontFamily = FontFamily.Default,
+    subtitleColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurfaceVariant,
     titleColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurface,
     onClick: (() -> Unit)? = null,
     trailing: @Composable (() -> Unit)? = null
@@ -486,7 +552,7 @@ private fun SettingsRow(
                 Text(
                     text = it,
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = subtitleFont),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = subtitleColor
                 )
             }
         }
@@ -499,8 +565,10 @@ private fun SettingsSwitchRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
     subtitle: String? = null,
+    subtitleColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurfaceVariant,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    onClick: (() -> Unit)? = null
 ) {
     Row(
         modifier = Modifier
@@ -515,11 +583,21 @@ private fun SettingsSwitchRow(
             tint = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(modifier = Modifier.width(16.dp))
-        Column(modifier = Modifier.weight(1f)) {
+        // Clickable on the text only, so the Switch keeps its own toggle action
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .then(
+                    if (onClick != null) Modifier.clickable(
+                        onClickLabel = "Fix the SMS permission",
+                        role = Role.Button,
+                        onClick = onClick
+                    ) else Modifier
+                )
+        ) {
             Text(text = title, style = MaterialTheme.typography.bodyLarge)
             subtitle?.let {
-                Text(text = it, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(text = it, style = MaterialTheme.typography.bodySmall, color = subtitleColor)
             }
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
@@ -530,11 +608,12 @@ private fun SettingsSwitchRow(
 @Composable
 private fun SimSelectionRow(
     sims: List<SimOption>,
-    selectedId: Int,
+    selectedSlot: Int,
     onSelect: (Int) -> Unit
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val selectedSim = sims.find { it.subscriptionId == selectedId }
+    val selectedLabel = if (selectedSlot < 0) null
+        else sims.find { it.slot == selectedSlot }?.label ?: "SIM ${selectedSlot + 1} (not in phone)"
 
     Row(
         modifier = Modifier
@@ -556,8 +635,7 @@ private fun SimSelectionRow(
                 onExpandedChange = { expanded = !expanded }
             ) {
                 OutlinedTextField(
-                    value = selectedSim?.let { "${it.displayName} · ID: ${it.subscriptionId}" }
-                        ?: "Device Default",
+                    value = selectedLabel ?: "Device Default",
                     onValueChange = {},
                     readOnly = true,
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
@@ -573,15 +651,15 @@ private fun SimSelectionRow(
                     DropdownMenuItem(
                         text = { Text("Device Default") },
                         onClick = {
-                            onSelect(-1)
+                            onSelect(PreferredSim.NONE)
                             expanded = false
                         }
                     )
                     sims.forEach { sim ->
                         DropdownMenuItem(
-                            text = { Text("${sim.displayName} · ID: ${sim.subscriptionId}") },
+                            text = { Text(sim.label) },
                             onClick = {
-                                onSelect(sim.subscriptionId)
+                                onSelect(sim.slot)
                                 expanded = false
                             }
                         )

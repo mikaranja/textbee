@@ -15,16 +15,94 @@ import * as http from 'http'
 import * as https from 'https'
 import { lookup as dnsLookup } from 'dns'
 import { BlockList, isIP, LookupFunction } from 'net'
-import { v4 as uuidv4 } from 'uuid'
 import { Cron } from '@nestjs/schedule'
 import * as crypto from 'crypto'
 import mongoose from 'mongoose'
 import { SMS } from '../gateway/schemas/sms.schema'
 import { resolveSimUsedReport } from '../gateway/sim-report'
+import { smsErrorFields } from '../gateway/sms-errors'
 import { WebhookQueueService } from './queue/webhook-queue.service'
 import { MailService } from '../mail/mail.service'
 import { firstName } from '../mail/first-name'
+import { skipReason } from '../mail/email-eligibility'
 import { UsersService } from '../users/users.service'
+import {
+  BillingService,
+  defaultWebhookLimit,
+} from '../billing/billing.service'
+import { MonitoredJob, pingJob } from '../common/job-monitor'
+
+// Longer than the 60 second delivery timeout cap, so an attempt in flight keeps its claim.
+const DELIVERY_CLAIM_MS = 5 * 60 * 1000
+
+// Joined documents in delivery history carry fields this endpoint must not
+// expose. Drop them from the response.
+export const NOTIFICATION_SECRET_FIELDS = {
+  'webhookSubscriptionData.signingSecret': 0,
+} as const
+
+// The only device fields delivery history shows; nothing else of the device is joined
+export const NOTIFICATION_DEVICE_FIELDS = {
+  _id: 0,
+  name: 1,
+  brand: 1,
+  model: 1,
+} as const
+
+// Delivery status rules. A field the document never set counts as null; in an
+// aggregation expression a missing field is not equal to null, hence $ifNull.
+export const NOTIFICATION_STATUS_EXPRESSION = {
+  $switch: {
+    branches: [
+      {
+        case: { $ne: [{ $ifNull: ['$deliveredAt', null] }, null] },
+        then: 'delivered',
+      },
+      {
+        case: {
+          $or: [
+            { $ne: [{ $ifNull: ['$deliveryAttemptAbortedAt', null] }, null] },
+            { $gte: ['$deliveryAttemptCount', 10] },
+          ],
+        },
+        then: 'failed',
+      },
+      {
+        case: {
+          $and: [
+            { $gt: ['$deliveryAttemptCount', 0] },
+            { $lt: ['$deliveryAttemptCount', 10] },
+          ],
+        },
+        then: 'retrying',
+      },
+    ],
+    default: 'pending',
+  },
+}
+
+// The same rules as query predicates, so the status filter runs in $match.
+// In a query, `null` matches a missing field.
+export const NOTIFICATION_STATUS_FILTERS: Record<string, Record<string, any>> = {
+  delivered: { deliveredAt: { $ne: null } },
+  failed: {
+    deliveredAt: null,
+    $or: [
+      { deliveryAttemptAbortedAt: { $ne: null } },
+      { deliveryAttemptCount: { $gte: 10 } },
+    ],
+  },
+  retrying: {
+    deliveredAt: null,
+    deliveryAttemptAbortedAt: null,
+    deliveryAttemptCount: { $gt: 0, $lt: 10 },
+  },
+  pending: {
+    deliveredAt: null,
+    deliveryAttemptAbortedAt: null,
+    deliveryAttemptCount: { $not: { $gt: 0 } },
+  },
+}
 
 const blockedAddresses = new BlockList()
 for (const [address, prefix] of [
@@ -76,6 +154,7 @@ export class WebhookService {
     private webhookQueueService: WebhookQueueService,
     private mailService: MailService,
     private usersService: UsersService,
+    private billingService: BillingService,
   ) {}
 
   async findOne({ user, webhookId }) {
@@ -164,7 +243,14 @@ export class WebhookService {
       webhookSubscription: { $in: allowedSubscriptionIds },
     }
 
-    if (eventType) {
+    if (eventType !== undefined && eventType !== '') {
+      // Query strings can carry objects (eventType[$ne]=x); accept known event names only.
+      if (
+        typeof eventType !== 'string' ||
+        !Object.values(WebhookEvent).includes(eventType as WebhookEvent)
+      ) {
+        throw new HttpException('Invalid eventType', HttpStatus.BAD_REQUEST)
+      }
       matchStage.event = eventType
     }
 
@@ -182,84 +268,19 @@ export class WebhookService {
     const limitNum = Math.max(1, Number.parseInt(limit.toString()) || 10)
     const skip = (pageNum - 1) * limitNum
 
-    const commonPipeline: any[] = [
-      { $match: matchStage },
-      {
-        $lookup: {
-          from: 'sms',
-          localField: 'sms',
-          foreignField: '_id',
-          as: 'smsData',
-        },
-      },
-      { $unwind: { path: '$smsData', preserveNullAndEmptyArrays: true } },
-      {
-        $lookup: {
-          from: 'devices',
-          localField: 'smsData.device',
-          foreignField: '_id',
-          as: 'deviceData',
-        },
-      },
-      { $unwind: { path: '$deviceData', preserveNullAndEmptyArrays: true } },
-      {
-        $lookup: {
-          from: 'webhooksubscriptions',
-          localField: 'webhookSubscription',
-          foreignField: '_id',
-          as: 'webhookSubscriptionData',
-        },
-      },
-      {
-        $unwind: {
-          path: '$webhookSubscriptionData',
-          preserveNullAndEmptyArrays: true,
-        },
-      },
-      {
-        $addFields: {
-          computedStatus: {
-            $cond: {
-              if: { $ne: ['$deliveredAt', null] },
-              then: 'delivered',
-              else: {
-                $cond: {
-                  if: {
-                    $or: [
-                      { $ne: ['$deliveryAttemptAbortedAt', null] },
-                      { $gte: ['$deliveryAttemptCount', 10] }
-                    ]
-                  },
-                  then: 'failed',
-                  else: {
-                    $cond: {
-                      if: {
-                        $and: [
-                          { $eq: ['$deliveredAt', null] },
-                          { $eq: ['$deliveryAttemptAbortedAt', null] },
-                          { $gt: ['$deliveryAttemptCount', 0] },
-                          { $lt: ['$deliveryAttemptCount', 10] }
-                        ]
-                      },
-                      then: 'retrying',
-                      else: 'pending'
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      },
-    ]
-
-    // Apply status filter
     if (status) {
-      commonPipeline.push({
-        $match: {
-          computedStatus: status
+      const statusFilter =
+        typeof status === 'string' &&
+        Object.prototype.hasOwnProperty.call(NOTIFICATION_STATUS_FILTERS, status)
+          ? NOTIFICATION_STATUS_FILTERS[status]
+          : undefined
+      if (!statusFilter) {
+        return {
+          data: [],
+          meta: { page: pageNum, limit: limitNum, total: 0, totalPages: 0 },
         }
-      })
+      }
+      Object.assign(matchStage, statusFilter)
     }
 
     if (deviceId) {
@@ -270,40 +291,56 @@ export class WebhookService {
         )
       }
 
-      commonPipeline.push({
-        $match: {
-          'deviceData._id': new mongoose.Types.ObjectId(deviceId),
-        },
-      })
+      // Copied from sms.device when the notification is created.
+      matchStage['payload.deviceId'] = new mongoose.Types.ObjectId(deviceId)
     }
 
-    const facetPipeline = [
-      ...commonPipeline,
-      {
-        $facet: {
-          totalCount: [{ $count: 'count' }],
-          data: [
-            { $sort: { createdAt: -1 } },
-            { $skip: skip },
-            { $limit: limitNum },
-          ],
-        },
-      },
-      {
-        $project: {
-          data: 1,
-          totalCount: {
-            $ifNull: [{ $arrayElemAt: ['$totalCount.count', 0] }, 0],
+    // Filter, sort and page first, so the lookups run for one page only.
+    const [total, data] = await Promise.all([
+      this.webhookNotificationModel.countDocuments(matchStage),
+      this.webhookNotificationModel.aggregate([
+        { $match: matchStage },
+        { $sort: { createdAt: -1, _id: -1 } },
+        { $skip: skip },
+        { $limit: limitNum },
+        {
+          $lookup: {
+            from: 'sms',
+            localField: 'sms',
+            foreignField: '_id',
+            as: 'smsData',
           },
         },
-      },
-    ]
+        { $unwind: { path: '$smsData', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'devices',
+            localField: 'smsData.device',
+            foreignField: '_id',
+            pipeline: [{ $project: NOTIFICATION_DEVICE_FIELDS }],
+            as: 'deviceData',
+          },
+        },
+        { $unwind: { path: '$deviceData', preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: 'webhooksubscriptions',
+            localField: 'webhookSubscription',
+            foreignField: '_id',
+            as: 'webhookSubscriptionData',
+          },
+        },
+        {
+          $unwind: {
+            path: '$webhookSubscriptionData',
+            preserveNullAndEmptyArrays: true,
+          },
+        },
+        { $addFields: { computedStatus: NOTIFICATION_STATUS_EXPRESSION } },
+        { $project: NOTIFICATION_SECRET_FIELDS },
+      ]),
+    ])
 
-    const [result] =
-      await this.webhookNotificationModel.aggregate(facetPipeline)
-
-    const total = result?.totalCount || 0
-    const data = result?.data || []
     const totalPages = Math.ceil(total / limitNum)
 
     return {
@@ -337,16 +374,23 @@ export class WebhookService {
       throw new HttpException('Invalid event type', HttpStatus.BAD_REQUEST)
     }
 
-    const maxPerUser = this.getMaxWebhooksPerUser()
-    const existingCount = await this.webhookSubscriptionModel.countDocuments({
-      user: user._id,
-      deletedAt: null,
-    })
-    if (existingCount >= maxPerUser) {
-      throw new HttpException(
-        `You can create at most ${maxPerUser} webhook subscriptions`,
-        HttpStatus.BAD_REQUEST,
-      )
+    const webhookLimit = await this.getWebhookLimit(user._id)
+    if (webhookLimit !== -1) {
+      const existingCount = await this.webhookSubscriptionModel.countDocuments({
+        user: user._id,
+        deletedAt: null,
+      })
+      if (existingCount >= webhookLimit) {
+        throw new HttpException(
+          {
+            message: `Your plan allows up to ${webhookLimit} webhook subscription${webhookLimit === 1 ? '' : 's'} and you have ${existingCount}. Delete one, upgrade your plan, or contact support@textbee.dev for a higher limit.`,
+            hasReachedLimit: true,
+            webhookLimit,
+            webhookCount: existingCount,
+          },
+          HttpStatus.BAD_REQUEST,
+        )
+      }
     }
 
     // TODO: Encrypt signing secret
@@ -456,11 +500,20 @@ export class WebhookService {
     return trimmed.slice(0, 64)
   }
 
-  private getMaxWebhooksPerUser(): number {
-    const raw = parseInt(process.env.MAX_WEBHOOKS_PER_USER ?? '5', 10)
-    if (Number.isNaN(raw) || raw < 1) return 5
-    // Hard upper bound to keep fan-out cost predictable.
-    return Math.min(raw, 25)
+  // Subscription override, then plan, then MAX_WEBHOOKS_PER_USER. -1 means
+  // unlimited. If the lookup itself fails, ask the caller to retry instead of
+  // applying a default that may be lower than the user's plan.
+  private async getWebhookLimit(userId: Types.ObjectId | string): Promise<number> {
+    try {
+      const limits = await this.billingService.getUserLimits(userId?.toString())
+      return limits?.webhookLimit ?? defaultWebhookLimit()
+    } catch (error) {
+      console.error('getWebhookLimit: failed to load limits', error)
+      throw new HttpException(
+        'Could not check your webhook limit. Please try again.',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      )
+    }
   }
 
   private validateDeliveryUrl(deliveryUrl: string): void {
@@ -561,10 +614,30 @@ export class WebhookService {
       return
     }
 
+    // A repeated status report must not notify the same endpoint twice.
+    // UNKNOWN_STATE covers several different statuses, so each one still goes out.
+    const alreadyNotified = new Set(
+      event === WebhookEvent.UNKNOWN_STATE
+        ? []
+        : (
+            await this.webhookNotificationModel.distinct('webhookSubscription', {
+              sms: sms._id,
+              event,
+              webhookSubscription: {
+                $in: webhookSubscriptions.map((s) => s._id),
+              },
+              deliveryAttemptAbortedAt: null,
+            })
+          ).map(String),
+    )
+    const pending = webhookSubscriptions.filter(
+      (subscription) => !alreadyNotified.has(String(subscription._id)),
+    )
+
     // Fan out: one notification + one queue job per matching subscription.
     // Use allSettled so a single failed enqueue does not block the others.
     const results = await Promise.allSettled(
-      webhookSubscriptions.map((subscription) =>
+      pending.map((subscription) =>
         this.createAndEnqueueNotification({ subscription, sms, event }),
       ),
     )
@@ -588,7 +661,7 @@ export class WebhookService {
     sms: SMS
     event: WebhookEvent
   }) {
-    const idempotencyKey = uuidv4()
+    const idempotencyKey = crypto.randomUUID()
     const deliveryUrlSnapshot = subscription.deliveryUrl
 
     let payload: Record<string, any> = {
@@ -630,17 +703,24 @@ export class WebhookService {
         }
         break
 
-      case WebhookEvent.MESSAGE_FAILED:
+      case WebhookEvent.MESSAGE_FAILED: {
+        // Same text as the API returns; the stored text stays as it was
+        const { errorMessage, errorName, deviceMessage, docsUrl } =
+          smsErrorFields(sms)
         payload = {
           ...payload,
           smsBatchId: sms.smsBatch,
           status: sms.status,
           recipient: sms.recipient,
           errorCode: sms.errorCode,
-          errorMessage: sms.errorMessage,
+          errorMessage: errorMessage ?? sms.errorMessage,
+          ...(errorName && { errorName }),
+          ...(deviceMessage && { deviceMessage }),
+          ...(docsUrl && { docsUrl }),
           failedAt: sms.failedAt,
         }
         break
+      }
 
       case WebhookEvent.UNKNOWN_STATE:
         payload = {
@@ -667,19 +747,50 @@ export class WebhookService {
       deliveryUrl: deliveryUrlSnapshot,
     })
 
-    await this.webhookQueueService.addWebhookDeliveryJob(
-      webhookNotification._id.toString(),
-    )
+    try {
+      await this.webhookQueueService.addWebhookDeliveryJob(
+        webhookNotification._id.toString(),
+      )
+    } catch (error) {
+      // Due now, so the retry cron picks it up instead of it staying pending forever.
+      await this.webhookNotificationModel
+        .updateOne(
+          { _id: webhookNotification._id },
+          { $set: { nextDeliveryAttemptAt: new Date() } },
+        )
+        .catch(() => undefined)
+      throw error
+    }
   }
 
   async attemptWebhookDelivery(notificationId: string) {
     const now = new Date()
-    const webhookNotification = await this.webhookNotificationModel.findById(
-      notificationId,
-    )
+    // Claims the notification so a duplicate or stale job cannot send it again.
+    const webhookNotification =
+      await this.webhookNotificationModel.findOneAndUpdate(
+        {
+          _id: notificationId,
+          deliveredAt: null,
+          deliveryAttemptAbortedAt: null,
+          $or: [
+            { nextDeliveryAttemptAt: null },
+            { nextDeliveryAttemptAt: { $lte: now } },
+          ],
+        },
+        {
+          $set: {
+            nextDeliveryAttemptAt: new Date(
+              now.getTime() + DELIVERY_CLAIM_MS,
+            ),
+          },
+        },
+        { returnDocument: 'after' },
+      )
 
     if (!webhookNotification) {
-      console.log(`Webhook notification not found for ${notificationId}`)
+      console.log(
+        `Webhook notification ${notificationId} is missing, delivered, aborted, or not due, skipping`,
+      )
       return
     }
 
@@ -691,6 +802,8 @@ export class WebhookService {
     )
 
     if (!webhookSubscription) {
+      webhookNotification.deliveryAttemptAbortedAt = now
+      await webhookNotification.save()
       console.log(`Webhook subscription not found for ${webhookSubscriptionId}`)
       return
     }
@@ -707,9 +820,17 @@ export class WebhookService {
     const deliveryUrl = webhookSubscription?.deliveryUrl
     const signingSecret = webhookSubscription?.signingSecret
 
+    // Sign and send the same string so the signed bytes match the body.
+    const body = JSON.stringify(webhookNotification.payload)
     const signature = crypto
       .createHmac('sha256', signingSecret)
-      .update(JSON.stringify(webhookNotification.payload))
+      .update(body)
+      .digest('hex')
+    // Fresh per attempt, so a retry carries a new timestamp.
+    const timestamp = Math.floor(Date.now() / 1000).toString()
+    const timestampedSignature = crypto
+      .createHmac('sha256', signingSecret)
+      .update(`${timestamp}.${body}`)
       .digest('hex')
 
     let httpStatusCode: number | undefined
@@ -725,10 +846,15 @@ export class WebhookService {
       // IP-literal hosts skip the agent lookup, so re-check them here.
       this.validateDeliveryUrl(deliveryUrl)
 
-      const response = await axios.post(deliveryUrl, webhookNotification.payload, {
+      const response = await axios.post(deliveryUrl, body, {
         headers: {
+          'Content-Type': 'application/json',
           'X-Signature': signature,
+          'X-Textbee-Timestamp': timestamp,
+          'X-Textbee-Signature': `t=${timestamp},v1=${timestampedSignature}`,
         },
+        // Send the signed string as is, without re-serializing it.
+        transformRequest: [(data) => data],
         timeout: deliveryTimeoutMs,
         maxRedirects: 5,
         // Redirects to IP literals skip the agent lookup, so check each hop here.
@@ -848,6 +974,15 @@ export class WebhookService {
   // Check for notifications that need to be delivered every 5 minutes
   @Cron('0 */5 * * * *')
   async checkForNotificationsToDeliver() {
+    try {
+      await this.queueDueNotifications()
+      pingJob(MonitoredJob.webhookRetrySweep)
+    } catch (error) {
+      console.error('Webhook retry sweep failed:', error)
+    }
+  }
+
+  private async queueDueNotifications() {
     const now = new Date()
     const fiveMinutesAgo = new Date(now.getTime() - 5 * 60 * 1000)
     const oneMonthAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000)
@@ -916,6 +1051,15 @@ export class WebhookService {
 
   @Cron('0 6 * * *')
   async autoDisableSubscriptionsWithHighFailureRate() {
+    try {
+      await this.disableSubscriptionsWithHighFailureRate()
+      pingJob(MonitoredJob.webhookAutoDisable)
+    } catch (error) {
+      console.error('Webhook auto-disable sweep failed:', error)
+    }
+  }
+
+  private async disableSubscriptionsWithHighFailureRate() {
     const { threshold, lookbackDays, minFailureRate } = this.getAutoDisableConfig()
     const now = new Date()
     const since = new Date(now.getTime() - lookbackDays * 24 * 60 * 60 * 1000)
@@ -1069,6 +1213,12 @@ export class WebhookService {
       if (!user?.email) {
         console.log(
           `Webhook subscription ${subscription._id} auto-disabled but no user/email to notify`,
+        )
+        continue
+      }
+      if (skipReason(user, false)) {
+        console.log(
+          `Webhook subscription ${subscription._id} auto-disabled, owner is banned or pending deletion`,
         )
         continue
       }
