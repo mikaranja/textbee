@@ -1,4 +1,5 @@
-import { HandlebarsAdapter, MailerModule } from '@nest-modules/mailer'
+import { MailerModule } from '@nestjs-modules/mailer'
+import { HandlebarsAdapter } from '@nestjs-modules/mailer/adapters/handlebars.adapter'
 import { Module } from '@nestjs/common'
 import { MongooseModule } from '@nestjs/mongoose'
 import { join } from 'path'
@@ -28,6 +29,12 @@ import { SesEventsService } from './ses-events.service'
     ]),
     MailerModule.forRoot({
       transport: mailTransportConfig,
+      // Plain nodemailer behaviour: one attempt, original errors, the message
+      // sent exactly as built.
+      retry: false,
+      wrapErrors: false,
+      validate: false,
+      textFromHtml: false,
       defaults: {
         from: `${process.env.MAIL_FROM}`,
       },

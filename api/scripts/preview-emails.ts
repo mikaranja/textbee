@@ -2,14 +2,14 @@
  * Renders every mail template to HTML you can open in a browser.
  *
  * Mirrors what MailerModule actually does at send time, including the
- * inline-css pass, so what you see here is what lands in the inbox. Without
+ * CSS inlining pass, so what you see here is what lands in the inbox. Without
  * this the only way to review an email was to send one.
  *
  *   pnpm preview:emails
  */
 import * as fs from 'fs'
 import * as path from 'path'
-import inlineCss = require('inline-css')
+import { inline } from '@css-inline/css-inline'
 import { renderTemplate, TEMPLATE_DIR } from '../src/mail/render-template'
 
 const OUT_DIR = path.join(__dirname, '..', 'tmp', 'email-preview')
@@ -69,7 +69,7 @@ const SAMPLES: Record<string, Record<string, any>> = {
  * Cheap structural checks on the rendered output. These are the failures that
  * are invisible when reading the template source: a stray tag that puts the
  * whole document outside <html>, or a quoted font name that terminates its own
- * style attribute once inline-css re-emits it with double quotes.
+ * style attribute once the inliner re-emits it with double quotes.
  */
 function validate(name: string, html: string): string[] {
   const problems: string[] = []
@@ -122,7 +122,7 @@ async function main() {
     const context = { currentYear: YEAR, ...(SAMPLES[name] ?? {}) }
     const html = renderTemplate(name, context)
     // The adapter inlines CSS before sending, so the preview must too.
-    const inlined = await inlineCss(html, { url: ' ' })
+    const inlined = inline(html, { loadRemoteStylesheets: false })
     fs.writeFileSync(path.join(OUT_DIR, `${name}.html`), inlined)
     rendered.push(name)
     if (!SAMPLES[name]) console.warn(`  no sample context for ${name}`)

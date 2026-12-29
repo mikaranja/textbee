@@ -5,7 +5,7 @@
     {{#> email-layout title="..." preheader="..."}} ...content... {{/email-layout}}
 
   Two constraints shape this markup:
-  - The mailer runs inline-css over the output, which strips @media rules.
+  - The mailer inlines CSS over the output, which strips @media rules.
     Nothing here may depend on a media query. Widths are fluid, capped with
     max-width, so it adapts without one.
   - Outlook renders through Word, which ignores max-width on body, box-shadow,
