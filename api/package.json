@@ -53,7 +53,7 @@
     "firebase-admin": "^13.10.0",
     "handlebars": "^4.7.10",
     "ioredis": "^6.0.0",
-    "mongoose": "^9.11.4",
+    "mongoose": "^9.12.2",
     "nodemailer": "^10.3.1",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
@@ -114,7 +114,8 @@
     },
     "overrides": {
       "msgpackr-extract": "3.0.4",
-      "websocket-driver": ">=0.8.3"
+      "websocket-driver": ">=0.8.3",
+      "es-toolkit": "^1.53.1"
     }
   }
 }
